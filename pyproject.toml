@@ -20,8 +20,8 @@ dependencies = [
 [project.scripts]
 imessage-mlx = "imessage_mlx.cli:app"
 
-[tool.uv]
-dev-dependencies = [
+[dependency-groups]
+dev = [
   "pytest>=8,<10",
   "pytest-cov>=6,<8",
   "ruff>=0.12,<1",

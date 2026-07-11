@@ -31,6 +31,48 @@ def _command_ok(
     return result.returncode == 0, result.stdout
 
 
+def _training_completed(training: dict[str, Any], training_config: dict[str, Any]) -> bool:
+    return bool(
+        training["global_step"] > 0
+        and (
+            training.get("early_stopped", False)
+            or training["epoch"] >= int(training_config["epochs"])
+        )
+    )
+
+
+def _selected_model_matches(selection: dict[str, Any], training_config: dict[str, Any]) -> bool:
+    return selection.get("selected") == training_config.get("name")
+
+
+def _artifact_provenance_checks(
+    evaluation: dict[str, Any],
+    exported_metrics: dict[str, Any],
+    manifest: dict[str, Any],
+    final_tokenizer_hash: str,
+    best_state: dict[str, Any],
+    best_model_hash: str,
+    best_tokenizer_hash: str,
+) -> dict[str, bool]:
+    return {
+        "checkpoint_and_evaluation_data_match": manifest.get("checkpoint_data_hashes")
+        == manifest.get("evaluation_data_hashes"),
+        "evaluation_and_final_model_match": manifest.get("evaluation_model_sha256")
+        == manifest.get("model_sha256"),
+        "current_evaluation_matches_manifest": evaluation.get("checkpoint_model_sha256")
+        == manifest.get("evaluation_model_sha256")
+        and evaluation.get("data_hashes") == manifest.get("evaluation_data_hashes"),
+        "exported_metrics_match_current_evaluation": exported_metrics == evaluation,
+        "final_tokenizer_hash_matches": final_tokenizer_hash == manifest.get("tokenizer_sha256"),
+        "best_checkpoint_model_matches": best_model_hash == manifest.get("model_sha256"),
+        "best_checkpoint_data_matches": best_state.get("dataset_hashes")
+        == manifest.get("checkpoint_data_hashes"),
+        "best_checkpoint_tokenizer_matches": best_state.get("tokenizer_sha256")
+        == manifest.get("tokenizer_sha256")
+        == best_tokenizer_hash,
+    }
+
+
 def completion_audit(
     project_root: str | Path,
     *,
@@ -50,8 +92,10 @@ def completion_audit(
     selection = _load(root / "work/reports/model-selection.json")
     training = _load(run / "training-summary.json")
     best_state = _load(run / "best/trainer-state.json")
+    training_config = _load(run / "best/training-config.json")
     evaluation = _load(root / "outputs/evaluation.json")
     manifest = _load(final / "data-manifest.json")
+    exported_metrics = _load(final / "metrics.json")
     model_config = _load(final / "model-config.json")
     tokenizer = load_tokenizer(final / "tokenizer")
 
@@ -114,11 +158,11 @@ def completion_audit(
         "model_and_tokenizer_vocab_match": model_config["vocab_size"] == tokenizer.get_vocab_size(),
     }
     gate_c = {
-        "model_selected_from_real_token_count": selection["selected"] == "model-1m",
-        "random_initialization_recorded": not training["initialized_from_checkpoint"],
+        "model_selected_from_real_token_count": _selected_model_matches(selection, training_config),
+        "random_initialization_recorded": best_state.get("initialization_origin") == "random",
         "no_pretrained_weights_recorded": not training["pretrained_weights_used"],
         "compiled_mlx_step_recorded": best_state["compiled_step"],
-        "training_completed": training["global_step"] > 0 and training["epoch"] == 5,
+        "training_completed": _training_completed(training, training_config),
         "best_and_last_checkpoints_present": all(
             (run / name).is_dir() for name in ("best", "last")
         ),
@@ -138,6 +182,15 @@ def completion_audit(
         "final_artifacts_complete": required_final <= actual_final,
         "final_model_hash_matches": sha256_file(final / "model.safetensors")
         == manifest["model_sha256"],
+        **_artifact_provenance_checks(
+            evaluation,
+            exported_metrics,
+            manifest,
+            sha256_file(final / "tokenizer/tokenizer.json"),
+            best_state,
+            sha256_file(run / "best/model.safetensors"),
+            sha256_file(run / "best/tokenizer/tokenizer.json"),
+        ),
         "optimizer_excluded_from_final": "optimizer.safetensors" not in actual_final,
         "fresh_process_chat_cli_passed": cli_ok,
         "fresh_process_output_has_no_obvious_pii": not contains_obvious_pii(cli_stdout),

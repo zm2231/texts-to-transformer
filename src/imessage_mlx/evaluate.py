@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 from typing import Any
@@ -14,7 +15,25 @@ from imessage_mlx.dataset import load_tokens, materialize_batch, window_count
 from imessage_mlx.generate import generate_ids
 from imessage_mlx.model.transformer import causal_lm_loss, perplexity
 from imessage_mlx.tokenizer.train import load_tokenizer
-from imessage_mlx.utils import write_json
+from imessage_mlx.utils import sha256_file, write_json
+
+
+def _validate_evaluation_data_hashes(
+    checkpoint_hashes: dict[str, str] | None, evaluation_hashes: dict[str, str]
+) -> None:
+    if checkpoint_hashes is None:
+        raise ValueError(
+            "Checkpoint does not record dataset hashes; start a new run before evaluation"
+        )
+    if checkpoint_hashes != evaluation_hashes:
+        raise ValueError("Evaluation data does not match the checkpoint dataset")
+
+
+def _validate_checkpoint_tokenizer_hash(recorded_hash: str | None, actual_hash: str) -> None:
+    if recorded_hash is None:
+        raise ValueError("Checkpoint does not record its tokenizer hash")
+    if recorded_hash != actual_hash:
+        raise ValueError("Checkpoint tokenizer does not match its recorded hash")
 
 
 def _cross_entropy(model, tokens: np.ndarray, context: int, batch_size: int) -> float:
@@ -40,6 +59,20 @@ def _unigram_loss(train: np.ndarray, test: np.ndarray, vocab_size: int) -> float
     return float(-np.log(probabilities[np.asarray(test, dtype=np.int64)]).mean())
 
 
+def _me_target_mask(
+    tokens: np.ndarray, *, me_id: int, other_id: int, turn_end_id: int
+) -> np.ndarray:
+    target_is_me = np.zeros(tokens.size, dtype=bool)
+    inside_me_turn = False
+    for index, token_id in enumerate(tokens):
+        target_is_me[index] = inside_me_turn
+        if int(token_id) == me_id:
+            inside_me_turn = True
+        elif int(token_id) in (other_id, turn_end_id):
+            inside_me_turn = False
+    return target_is_me
+
+
 def _me_role_loss(
     model,
     tokens: np.ndarray,
@@ -55,6 +88,7 @@ def _me_role_loss(
     total_loss = 0.0
     total_tokens = 0
     count = window_count(tokens, context)
+    target_is_me = _me_target_mask(tokens, me_id=me_id, other_id=other_id, turn_end_id=turn_end_id)
     model.eval()
     for start in range(0, count, batch_size):
         indices = np.arange(start, min(start + batch_size, count))
@@ -62,27 +96,37 @@ def _me_role_loss(
         logits = model(mx.array(inputs_np))
         losses = nn.losses.cross_entropy(logits, mx.array(targets_np), reduction="none")
         mx.eval(losses)
-        mask = np.zeros_like(targets_np, dtype=bool)
-        for row_index, row in enumerate(inputs_np):
-            inside_me_turn = False
-            for position, token_id in enumerate(row):
-                if int(token_id) == me_id:
-                    inside_me_turn = True
-                elif int(token_id) == other_id:
-                    inside_me_turn = False
-                mask[row_index, position] = inside_me_turn
-                if int(token_id) == turn_end_id:
-                    inside_me_turn = False
+        mask = np.stack(
+            [
+                target_is_me[int(index) * (context + 1) + 1 : (int(index) + 1) * (context + 1)]
+                for index in indices
+            ]
+        )
         batch_losses = np.asarray(losses)
         total_loss += float(batch_losses[mask].sum())
         total_tokens += int(mask.sum())
     return (total_loss / total_tokens if total_tokens else None), total_tokens
 
 
-def _ngram_hashes(tokens: np.ndarray, size: int, maximum: int = 2_000_000) -> set[bytes]:
+def _matching_ngrams(
+    tokens: np.ndarray, generated_arrays: list[np.ndarray], size: int
+) -> set[bytes]:
+    candidates = {
+        array[index : index + size].tobytes()
+        for array in generated_arrays
+        for index in range(max(0, len(array) - size + 1))
+    }
+    if not candidates:
+        return set()
     values = np.asarray(tokens, dtype=np.uint32)
-    count = min(maximum, max(0, len(values) - size + 1))
-    return {values[index : index + size].tobytes() for index in range(count)}
+    matches: set[bytes] = set()
+    for index in range(max(0, len(values) - size + 1)):
+        candidate = values[index : index + size].tobytes()
+        if candidate in candidates:
+            matches.add(candidate)
+            if matches == candidates:
+                break
+    return matches
 
 
 def evaluate_checkpoint(
@@ -94,9 +138,18 @@ def evaluate_checkpoint(
     generation_samples: int = 20,
 ) -> dict[str, Any]:
     checkpoint_path = Path(checkpoint)
+    data_path = Path(data_dir)
+    data_hashes = {
+        name: sha256_file(data_path / f"{name}.npy") for name in ("train", "validation", "test")
+    }
+    trainer_state = json.loads((checkpoint_path / "trainer-state.json").read_text(encoding="utf-8"))
+    _validate_evaluation_data_hashes(trainer_state.get("dataset_hashes"), data_hashes)
+    _validate_checkpoint_tokenizer_hash(
+        trainer_state.get("tokenizer_sha256"),
+        sha256_file(checkpoint_path / "tokenizer/tokenizer.json"),
+    )
     model = load_model(checkpoint_path)
     tokenizer = load_tokenizer(checkpoint_path / "tokenizer")
-    data_path = Path(data_dir)
     train = load_tokens(data_path / "train.npy")
     validation = load_tokens(data_path / "validation.npy")
     test = load_tokens(data_path / "test.npy")
@@ -106,19 +159,13 @@ def evaluate_checkpoint(
     me_loss, me_tokens = _me_role_loss(model, test, tokenizer, context, batch_size)
     unigram_loss = _unigram_loss(train, test, model.config.vocab_size)
 
-    train_8grams = _ngram_hashes(train, 8)
-    train_16grams = _ngram_hashes(train, 16)
     turn_end = tokenizer.token_to_id("<|turn_end|>")
     eos = tokenizer.token_to_id("<|eos|>")
     eos_ids = {token_id for token_id in (turn_end, eos) if token_id is not None}
     test_windows = window_count(test, context)
     sample_count = min(generation_samples, test_windows)
-    overlaps_8 = 0
-    overlaps_16 = 0
-    generated_8 = 0
-    generated_16 = 0
     pii_generations = 0
-    longest_match = 0
+    generated_arrays: list[np.ndarray] = []
     for index in range(sample_count):
         start = index * (context + 1)
         prompt = np.asarray(test[start : start + max(8, context // 2)], dtype=np.int64).tolist()
@@ -135,23 +182,24 @@ def evaluate_checkpoint(
         decoded = tokenizer.decode(generated, skip_special_tokens=True)
         pii_generations += int(contains_obvious_pii(decoded))
         array = np.asarray(generated, dtype=np.uint32)
-        current_longest = 0
-        for size, known in ((8, train_8grams), (16, train_16grams)):
-            matches = 0
-            possible = max(0, len(array) - size + 1)
-            for position in range(possible):
-                if array[position : position + size].tobytes() in known:
-                    matches += 1
-                    current_longest = max(current_longest, size)
-            if size == 8:
-                overlaps_8 += matches
-                generated_8 += possible
-            else:
-                overlaps_16 += matches
-                generated_16 += possible
-        longest_match = max(longest_match, current_longest)
+        generated_arrays.append(array)
+
+    matching_by_size = {size: _matching_ngrams(train, generated_arrays, size) for size in (8, 16)}
+    generated_by_size = {
+        size: sum(max(0, len(array) - size + 1) for array in generated_arrays) for size in (8, 16)
+    }
+    overlap_by_size = {
+        size: sum(
+            array[index : index + size].tobytes() in matching_by_size[size]
+            for array in generated_arrays
+            for index in range(max(0, len(array) - size + 1))
+        )
+        for size in (8, 16)
+    }
+    longest_match = max((size for size, matches in overlap_by_size.items() if matches), default=0)
 
     report = {
+        "checkpoint_model_sha256": sha256_file(checkpoint_path / "model.safetensors"),
         "parameter_count": model.parameter_count,
         "context_length": context,
         "train_tokens": int(train.size),
@@ -167,13 +215,15 @@ def evaluate_checkpoint(
         "unigram_test_loss": unigram_loss,
         "unigram_test_perplexity": math.exp(min(unigram_loss, 50)),
         "beats_unigram_baseline": test_loss < unigram_loss,
+        "data_hashes": data_hashes,
         "memorization": {
             "generation_samples": sample_count,
-            "generated_8grams": generated_8,
-            "matching_train_8grams": overlaps_8,
-            "generated_16grams": generated_16,
-            "matching_train_16grams": overlaps_16,
+            "generated_8grams": generated_by_size[8],
+            "matching_train_8grams": overlap_by_size[8],
+            "generated_16grams": generated_by_size[16],
+            "matching_train_16grams": overlap_by_size[16],
             "longest_detected_exact_match_tokens": longest_match,
+            "training_tokens_scanned": int(train.size),
             "generations_with_obvious_pii_pattern": pii_generations,
             "matched_text_persisted": False,
         },

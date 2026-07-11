@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import shutil
 import tempfile
 from pathlib import Path
@@ -12,7 +11,7 @@ from mlx.utils import tree_flatten, tree_unflatten
 
 from imessage_mlx.model.config import ModelConfig
 from imessage_mlx.model.transformer import TransformerLM
-from imessage_mlx.utils import ensure_private_dir, write_json
+from imessage_mlx.utils import ensure_private_dir, replace_directory, write_json
 
 
 def _save_tree(path: Path, value: Any) -> None:
@@ -56,9 +55,7 @@ def save_checkpoint(
             shutil.copytree(tokenizer_dir, temporary_path / "tokenizer")
             for path in (temporary_path / "tokenizer").rglob("*"):
                 path.chmod(0o700 if path.is_dir() else 0o600)
-        if destination_path.exists():
-            shutil.rmtree(destination_path)
-        os.replace(temporary_path, destination_path)
+        replace_directory(temporary_path, destination_path)
         destination_path.chmod(0o700)
         return destination_path
     finally:

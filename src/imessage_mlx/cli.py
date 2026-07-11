@@ -11,6 +11,7 @@ import mlx.core as mx
 import typer
 
 from imessage_mlx.audit import completion_audit
+from imessage_mlx.checkpoint import load_model
 from imessage_mlx.config import load_yaml, resolve_path
 from imessage_mlx.data.extract import extract_messages
 from imessage_mlx.data.inspect_schema import inspect_schema
@@ -21,7 +22,7 @@ from imessage_mlx.data.split import split_sessions
 from imessage_mlx.dataset import encode_all_splits, select_model
 from imessage_mlx.evaluate import evaluate_checkpoint
 from imessage_mlx.export import export_model
-from imessage_mlx.generate import stream_reply
+from imessage_mlx.generate import stream_reply_with_model
 from imessage_mlx.tokenizer.train import load_tokenizer, train_tokenizer
 from imessage_mlx.train import train_model
 from imessage_mlx.utils import ensure_private_dir, write_json
@@ -280,14 +281,20 @@ def export_command(
     metrics: Annotated[Path, typer.Option(help="Evaluation metrics JSON")] = Path(
         "outputs/evaluation.json"
     ),
+    split_report: Annotated[
+        Path | None, typer.Option(help="Optional JSON split report to include")
+    ] = None,
+    splits: Annotated[
+        Path | None, typer.Option(help="Optional JSONL split directory to hash")
+    ] = None,
 ) -> None:
     """Export the inference-only local artifact."""
     manifest = export_model(
         resolve_path(checkpoint),
         resolve_path(output),
         metrics_path=resolve_path(metrics),
-        split_report_path=resolve_path("work/reports/split-report.json"),
-        split_dir=resolve_path("work/splits"),
+        split_report_path=resolve_path(split_report) if split_report else None,
+        split_dir=resolve_path(splits) if splits else None,
     )
     _emit(manifest)
 
@@ -305,6 +312,8 @@ def chat_command(
 ) -> None:
     """Generate local reply suggestions; this command never sends messages."""
     model_path = resolve_path(model)
+    loaded_model = load_model(model_path)
+    loaded_tokenizer = load_tokenizer(model_path / "tokenizer")
     history: list[tuple[str, str]] = []
     typer.echo("Local MLX reply generator. Type /quit to exit. Nothing will be sent.")
     while True:
@@ -317,8 +326,9 @@ def chat_command(
             break
         typer.echo("me: ", nl=False)
         chunks = []
-        for chunk in stream_reply(
-            model_path,
+        for chunk in stream_reply_with_model(
+            loaded_model,
+            loaded_tokenizer,
             incoming,
             history=history,
             max_new_tokens=max_new_tokens,

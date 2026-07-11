@@ -19,7 +19,7 @@ from imessage_mlx.dataset import batch_indices, load_tokens, materialize_batch, 
 from imessage_mlx.model.config import ModelConfig
 from imessage_mlx.model.transformer import TransformerLM, causal_lm_loss, perplexity
 from imessage_mlx.tokenizer.train import load_tokenizer
-from imessage_mlx.utils import ensure_private_dir, write_json
+from imessage_mlx.utils import ensure_private_dir, sha256_file, write_json
 
 
 def learning_rate_at_step(
@@ -63,6 +63,37 @@ def _append_metric(path: Path, metric: dict[str, Any]) -> None:
     path.chmod(0o600)
 
 
+def _validate_dataset_hashes(
+    checkpoint_hashes: dict[str, str] | None, current_hashes: dict[str, str]
+) -> None:
+    if checkpoint_hashes is None:
+        raise ValueError(
+            "Checkpoint does not record dataset hashes; start a new run instead of resuming"
+        )
+    if checkpoint_hashes != current_hashes:
+        raise ValueError(
+            "Checkpoint dataset does not match the current encoded train/validation/test arrays"
+        )
+
+
+def _validate_tokenizer_hash(checkpoint_hash: str | None, current_hash: str) -> None:
+    if checkpoint_hash is None:
+        raise ValueError(
+            "Checkpoint does not record its tokenizer hash; start a new run instead of resuming"
+        )
+    if checkpoint_hash != current_hash:
+        raise ValueError("Checkpoint tokenizer does not match the current tokenizer")
+
+
+def _validate_resume_config(
+    checkpoint_config: dict[str, Any], current_config: dict[str, Any]
+) -> None:
+    if checkpoint_config != current_config:
+        raise ValueError(
+            "Checkpoint training configuration does not match the current configuration"
+        )
+
+
 def train_model(
     training_config: dict[str, Any],
     data_dir: str | Path,
@@ -75,6 +106,7 @@ def train_model(
     output = ensure_private_dir(output_dir)
     data_path = Path(data_dir)
     tokenizer = load_tokenizer(tokenizer_dir)
+    tokenizer_sha256 = sha256_file(Path(tokenizer_dir) / "tokenizer.json")
     actual_vocab_size = tokenizer.get_vocab_size()
     config_value = dict(training_config)
     config_value["vocab_size"] = actual_vocab_size
@@ -82,6 +114,9 @@ def train_model(
     context_length = model_config.max_sequence_length
     train_tokens = load_tokens(data_path / "train.npy")
     validation_tokens = load_tokens(data_path / "validation.npy")
+    dataset_hashes = {
+        name: sha256_file(data_path / f"{name}.npy") for name in ("train", "validation", "test")
+    }
     train_count = window_count(train_tokens, context_length)
     if not train_count:
         raise ValueError(
@@ -106,9 +141,19 @@ def train_model(
         "tokens_trained": 0,
         "best_validation_loss": math.inf,
         "evaluations_without_improvement": 0,
+        "dataset_hashes": dataset_hashes,
+        "tokenizer_sha256": tokenizer_sha256,
+        "initialization_origin": "random",
     }
     if resume_from is not None:
-        state.update(restore_training_state(resume_from, model, optimizer))
+        checkpoint_config = json.loads(
+            (Path(resume_from) / "training-config.json").read_text(encoding="utf-8")
+        )
+        _validate_resume_config(checkpoint_config, training_config)
+        restored_state = restore_training_state(resume_from, model, optimizer)
+        _validate_dataset_hashes(restored_state.get("dataset_hashes"), dataset_hashes)
+        _validate_tokenizer_hash(restored_state.get("tokenizer_sha256"), tokenizer_sha256)
+        state.update(restored_state)
 
     batch_size = int(training_config["batch_size"])
     epochs = int(training_config["epochs"])

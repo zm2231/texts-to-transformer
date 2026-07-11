@@ -163,6 +163,32 @@ def stream_reply(
     directory = Path(model_dir)
     model = load_model(directory)
     tokenizer = load_tokenizer(directory / "tokenizer")
+    yield from stream_reply_with_model(
+        model,
+        tokenizer,
+        other_message,
+        history=history,
+        max_new_tokens=max_new_tokens,
+        temperature=temperature,
+        top_p=top_p,
+        repetition_penalty=repetition_penalty,
+        seed=seed,
+    )
+
+
+def stream_reply_with_model(
+    model,
+    tokenizer,
+    other_message: str,
+    *,
+    history: list[tuple[str, str]] | None = None,
+    max_new_tokens: int = 64,
+    temperature: float = 0.8,
+    top_p: float = 0.9,
+    repetition_penalty: float = 1.1,
+    seed: int = 42,
+) -> Iterator[str]:
+    """Stream a reply from an already-loaded model without splitting UTF-8 characters."""
     prompt_ids = tokenizer.encode(
         format_reply_prompt(other_message, history), add_special_tokens=False
     ).ids
@@ -188,7 +214,14 @@ def stream_reply(
     ):
         generated.append(token_id)
         decoded = tokenizer.decode(generated, skip_special_tokens=True)
-        delta = decoded[len(emitted) :] if decoded.startswith(emitted) else decoded
-        emitted = decoded
+        # Byte-level tokenizers can temporarily decode an incomplete UTF-8 sequence as U+FFFD.
+        # Hold that suffix until more tokens arrive so already-emitted terminal text never needs
+        # to be replaced or duplicated.
+        stable = decoded.split("\ufffd", 1)[0]
+        delta = stable[len(emitted) :] if stable.startswith(emitted) else ""
+        emitted = stable
         if delta:
             yield delta
+    decoded = tokenizer.decode(generated, skip_special_tokens=True)
+    if decoded.startswith(emitted) and decoded != emitted:
+        yield decoded[len(emitted) :]

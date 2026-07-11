@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import tempfile
 from collections.abc import Iterable, Iterator
 from pathlib import Path
@@ -27,6 +28,29 @@ def ensure_private_file(path: str | Path) -> Path:
     file_path = Path(path)
     file_path.chmod(0o600)
     return file_path
+
+
+def replace_directory(staged: str | Path, destination: str | Path) -> Path:
+    """Install a staged directory and restore the previous one if replacement fails."""
+    staged_path = Path(staged)
+    destination_path = Path(destination)
+    backup_path = destination_path.with_name(f".{destination_path.name}.backup")
+    if backup_path.exists():
+        if destination_path.exists():
+            shutil.rmtree(backup_path)
+        else:
+            os.replace(backup_path, destination_path)
+    if destination_path.exists():
+        os.replace(destination_path, backup_path)
+    try:
+        os.replace(staged_path, destination_path)
+    except BaseException:
+        if backup_path.exists() and not destination_path.exists():
+            os.replace(backup_path, destination_path)
+        raise
+    else:
+        shutil.rmtree(backup_path, ignore_errors=True)
+    return destination_path
 
 
 def atomic_write_text(path: str | Path, text: str, *, private: bool = True) -> Path:

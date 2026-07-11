@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import json
+import shutil
 import sqlite3
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 from imessage_mlx.data.extract import extract_messages
 from imessage_mlx.data.sessions import build_sessions
@@ -116,6 +120,20 @@ def test_synthetic_end_to_end_pipeline_in_fresh_process(synthetic_db: Path, tmp_
         compile_step=True,
     )
     assert summary["global_step"] > 0
+    resumed_summary = train_model(
+        training_config,
+        work / "tokens",
+        outputs / "tokenizer",
+        outputs / "resumed-run",
+        resume_from=outputs / "run/last",
+        compile_step=False,
+    )
+    resumed_last_state = json.loads(
+        (outputs / "resumed-run/last/trainer-state.json").read_text(encoding="utf-8")
+    )
+    assert resumed_summary["initialized_from_checkpoint"]
+    assert resumed_summary["epoch"] == 1
+    assert resumed_last_state["initialization_origin"] == "random"
     metrics = evaluate_checkpoint(
         outputs / "run/best",
         work / "tokens",
@@ -124,13 +142,66 @@ def test_synthetic_end_to_end_pipeline_in_fresh_process(synthetic_db: Path, tmp_
         generation_samples=2,
     )
     assert metrics["test_loss"] > 0
-    export_model(
+    assert metrics["checkpoint_model_sha256"]
+    assert set(metrics["data_hashes"]) == {"train", "validation", "test"}
+    manifest = export_model(
         outputs / "run/best",
         outputs / "final",
         metrics_path=outputs / "evaluation.json",
         split_report_path=work / "split-report.json",
         split_dir=work / "splits",
     )
+    assert manifest["checkpoint_data_hashes"] == summary["dataset_hashes"]
+    assert manifest["evaluation_data_hashes"] == metrics["data_hashes"]
+    assert manifest["evaluation_model_sha256"] == manifest["model_sha256"]
+    assert manifest["tokenizer_sha256"] == summary["tokenizer_sha256"]
+
+    mismatched_metrics = dict(metrics)
+    missing_model_metrics = dict(metrics)
+    del missing_model_metrics["checkpoint_model_sha256"]
+    (outputs / "missing-model-evaluation.json").write_text(
+        json.dumps(missing_model_metrics), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="do not record"):
+        export_model(
+            outputs / "run/best",
+            outputs / "missing-model-final",
+            metrics_path=outputs / "missing-model-evaluation.json",
+        )
+
+    mismatched_metrics["checkpoint_model_sha256"] = "0" * 64
+    (outputs / "mismatched-evaluation.json").write_text(
+        json.dumps(mismatched_metrics), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="different checkpoint model"):
+        export_model(
+            outputs / "run/best",
+            outputs / "mismatched-final",
+            metrics_path=outputs / "mismatched-evaluation.json",
+        )
+
+    mismatched_metrics["checkpoint_model_sha256"] = metrics["checkpoint_model_sha256"]
+    mismatched_metrics["data_hashes"] = {**metrics["data_hashes"], "train": "f" * 64}
+    (outputs / "mismatched-evaluation.json").write_text(
+        json.dumps(mismatched_metrics), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="data does not match"):
+        export_model(
+            outputs / "run/best",
+            outputs / "mismatched-final",
+            metrics_path=outputs / "mismatched-evaluation.json",
+        )
+
+    tampered_checkpoint = outputs / "tampered-checkpoint"
+    shutil.copytree(outputs / "run/best", tampered_checkpoint)
+    tokenizer_file = tampered_checkpoint / "tokenizer/tokenizer.json"
+    tokenizer_file.write_text(tokenizer_file.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="tokenizer does not match"):
+        export_model(
+            tampered_checkpoint,
+            outputs / "tampered-final",
+            metrics_path=outputs / "evaluation.json",
+        )
 
     code = (
         "from imessage_mlx.generate import generate_reply; "

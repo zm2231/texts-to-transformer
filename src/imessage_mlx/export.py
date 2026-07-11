@@ -1,13 +1,12 @@
 from __future__ import annotations
 
 import json
-import os
 import shutil
 import tempfile
 from pathlib import Path
 from typing import Any
 
-from imessage_mlx.utils import ensure_private_dir, sha256_file, write_json
+from imessage_mlx.utils import ensure_private_dir, replace_directory, sha256_file, write_json
 
 
 def export_model(
@@ -35,16 +34,41 @@ def export_model(
             "stop_tokens": ["<|turn_end|>", "<|eos|>"],
         }
         write_json(temporary / "generation-config.json", generation_config)
-        metrics: dict[str, Any] = {}
-        if metrics_path is not None and Path(metrics_path).exists():
-            metrics = json.loads(Path(metrics_path).read_text(encoding="utf-8"))
+        if metrics_path is None or not Path(metrics_path).exists():
+            raise FileNotFoundError("A completed evaluation metrics file is required for export")
+        metrics: dict[str, Any] = json.loads(Path(metrics_path).read_text(encoding="utf-8"))
+        model_sha256 = sha256_file(temporary / "model.safetensors")
+        evaluated_model_sha256 = metrics.get("checkpoint_model_sha256")
+        if evaluated_model_sha256 is None:
+            raise ValueError("Evaluation metrics do not record the evaluated checkpoint model")
+        if evaluated_model_sha256 != model_sha256:
+            raise ValueError("Evaluation metrics were produced from a different checkpoint model")
         write_json(temporary / "metrics.json", metrics)
         manifest: dict[str, Any] = {
-            "model_sha256": sha256_file(temporary / "model.safetensors"),
+            "model_sha256": model_sha256,
             "private_local_artifact": True,
             "pretrained_weights_used": False,
             "pretrained_tokenizer_used": False,
         }
+        trainer_state_path = checkpoint_path / "trainer-state.json"
+        if trainer_state_path.exists():
+            trainer_state = json.loads(trainer_state_path.read_text(encoding="utf-8"))
+            if "dataset_hashes" in trainer_state:
+                manifest["checkpoint_data_hashes"] = trainer_state["dataset_hashes"]
+            recorded_tokenizer_hash = trainer_state.get("tokenizer_sha256")
+            actual_tokenizer_hash = sha256_file(checkpoint_path / "tokenizer/tokenizer.json")
+            if recorded_tokenizer_hash is None or recorded_tokenizer_hash != actual_tokenizer_hash:
+                raise ValueError("Checkpoint tokenizer does not match its recorded hash")
+            manifest["tokenizer_sha256"] = actual_tokenizer_hash
+        if "data_hashes" in metrics:
+            manifest["evaluation_data_hashes"] = metrics["data_hashes"]
+        manifest["evaluation_model_sha256"] = evaluated_model_sha256
+        checkpoint_hashes = manifest.get("checkpoint_data_hashes")
+        evaluation_hashes = manifest.get("evaluation_data_hashes")
+        if checkpoint_hashes is None or evaluation_hashes is None:
+            raise ValueError("Training and evaluation data provenance is required for export")
+        if checkpoint_hashes != evaluation_hashes:
+            raise ValueError("Evaluation data does not match the checkpoint dataset")
         if split_report_path is not None and Path(split_report_path).exists():
             manifest["split_report"] = json.loads(
                 Path(split_report_path).read_text(encoding="utf-8")
@@ -66,9 +90,7 @@ def export_model(
         (temporary / "README.md").chmod(0o600)
         for path in temporary.rglob("*"):
             path.chmod(0o700 if path.is_dir() else 0o600)
-        if destination.exists():
-            shutil.rmtree(destination)
-        os.replace(temporary, destination)
+        replace_directory(temporary, destination)
         destination.chmod(0o700)
         return manifest
     finally:
